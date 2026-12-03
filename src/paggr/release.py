@@ -1,11 +1,13 @@
 """Private aggregation: parse, bound, screen, noise, charge.
 
 One release walks five ordered stages.  Reports are folded and parsed, every
-contribution is clipped coordinate-wise to the cap, the roster and the
-duplicate ledger are consulted, the contributor count and the remaining
-epsilon budget gate the release, and only then is calibrated noise added and
-the budget charged.  A refused release consumes nothing and the caller's
-ledger is never written to.
+contribution is clipped coordinate-wise to the symmetric cap, the dropped
+roster and the duplicate ledger are consulted, the contributor count and the
+remaining epsilon budget gate the release (in that order), and only then is
+calibrated noise added and the budget charged.  A refused release consumes
+nothing and the caller's ledger is never written to: every mutation happens on
+a private copy, so a batch either lands completely or leaves the caller's
+state exactly as it was.
 """
 
 from __future__ import annotations
@@ -26,9 +28,15 @@ _CLIENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
 
 
 def _fold_client(value):
+    """Fold a client identifier: trim whitespace, lowercase, then validate.
+
+    The folded form is the canonical identity used everywhere, so two
+    spellings that differ only by case or surrounding whitespace collapse
+    into one contributor.
+    """
     if not isinstance(value, str):
         raise ValueError("invalid client")
-    text = value.strip()
+    text = value.strip().lower()
     if not 2 <= len(text) <= 24 or any(ch not in _CLIENT_CHARS for ch in text):
         raise ValueError("invalid client")
     if not text[0].isalpha():
@@ -47,15 +55,16 @@ def _fold_round(value):
 def _as_vector(value):
     if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
         raise ValueError("invalid vector")
-    if not MIN_DIM <= len(value) <= 9:
+    if not MIN_DIM <= len(value) <= MAX_DIM:
         raise ValueError("invalid vector")
     out = []
     for item in value:
         if not isinstance(item, (int, float)) or isinstance(item, bool):
             raise ValueError("invalid vector")
-        if not math.isfinite(item):
+        number = float(item)
+        if not math.isfinite(number):
             raise ValueError("invalid vector")
-        out.append(float(item))
+        out.append(number)
     return tuple(out)
 
 
@@ -81,7 +90,12 @@ def _parse_vector(text):
 
 
 def parse_report(raw):
-    """Parse ``<client>|<round>|v=<floats>`` into a folded report."""
+    """Parse ``<client>|<round>|v=<floats>`` into a folded report.
+
+    Repeated fields keep their first value and emit a ``duplicate:<field>``
+    warning; unknown fields emit ``unknown:<field>``.  Warnings are
+    de-duplicated and sorted ascending.
+    """
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("invalid report")
     parts = raw.split("|")
@@ -104,6 +118,10 @@ def parse_report(raw):
             raise ValueError("invalid report")
         if field not in REPORT_PARAMS:
             warnings.append("unknown:" + field)
+            continue
+        if field in seen:
+            # First spelling wins; later copies are reported, not applied.
+            warnings.append("duplicate:" + field)
             continue
         seen[field] = value.strip()
     if "v" not in seen:
@@ -132,28 +150,45 @@ def _check_report(record):
 def _check_cap(cap):
     if not isinstance(cap, (int, float)) or isinstance(cap, bool):
         raise ValueError("invalid cap")
-    if not math.isfinite(cap) or cap <= 0:
+    limit = float(cap)
+    if not math.isfinite(limit) or limit <= 0:
         raise ValueError("invalid cap")
-    return float(cap)
+    return limit
 
 
 def clip_contribution(vector, cap):
     """Clip every coordinate of one contribution into ``[-cap, cap]``."""
     vec = _as_vector(vector)
     limit = _check_cap(cap)
-    out = []
-    for value in vec:
-        out.append(round(min(limit, value), PLACES))
-    return tuple(out)
+    return tuple(
+        round(min(limit, max(-limit, value)), PLACES)
+        for value in vec
+    )
+
+
+def _was_bounded(original, clipped):
+    """Whether clipping actually moved any coordinate off its raw value."""
+    return tuple(clipped) != tuple(original)
 
 
 def sensitivity(cap):
-    """One-client L1 contribution sensitivity for a clipped coordinate."""
+    """One-client L1 contribution sensitivity for a clipped coordinate.
+
+    Each coordinate is bounded to ``[-cap, cap]``, so one client can move a
+    coordinate by at most ``2 * cap``.
+    """
     return round(2.0 * _check_cap(cap), PLACES)
 
 
 def noise_for(scale, seed, dim):
-    """Draw a deterministic Laplace sample per coordinate from ``seed``."""
+    """Deterministic Laplace noise, one independent draw per coordinate.
+
+    A single ``random.Random(seed)`` stream produces ``dim`` successive
+    inverse-CDF Laplace samples; every coordinate gets its own draw and the
+    whole sample is multiplied by ``scale`` (the calibrated noise scale,
+    ``sensitivity / epsilon``).  Same ``(scale, seed, dim)`` reproduces the
+    same tuple; changing ``scale`` by ``k`` scales every sample by ``k``.
+    """
     if not isinstance(scale, (int, float)) or isinstance(scale, bool):
         raise ValueError("invalid scale")
     if not math.isfinite(scale) or scale < 0:
@@ -162,6 +197,7 @@ def noise_for(scale, seed, dim):
         raise ValueError("invalid seed")
     if not isinstance(dim, int) or isinstance(dim, bool) or not MIN_DIM <= dim <= MAX_DIM:
         raise ValueError("invalid dim")
+    factor = float(scale)
     rng = random.Random(seed)
     samples = []
     for _ in range(dim):
@@ -172,8 +208,11 @@ def noise_for(scale, seed, dim):
             value = math.log(2.0 * drawn)
         else:
             value = -math.log(2.0 * (1.0 - drawn))
-        samples.append(round(value, PLACES))
-    return tuple([samples[0]] * dim)
+        sample = round(value * factor, PLACES)
+        if sample == 0:
+            sample = 0.0  # normalize -0.0 so the zero-scale result is plain 0
+        samples.append(sample)
+    return tuple(samples)
 
 
 def _check_state(state):
@@ -202,32 +241,48 @@ def _check_state(state):
             raise ValueError("invalid state")
 
 
+def _copy_row(row):
+    """Copy a release row, keeping tuple coordinates immutable."""
+    return {
+        name: tuple(value) if isinstance(value, (list, tuple)) else value
+        for name, value in row.items()
+    }
+
+
 def _copy(state):
+    """Return a detached copy of the ledger that aggregate may mutate."""
     return {
         "round": state["round"],
         "cap": float(state["cap"]),
         "spent": {key: float(value) for key, value in state["spent"].items()},
         "clients": dict(state["clients"]),
         "dropped": tuple(state["dropped"]),
-        "released": {
-            key: {
-                "sum": tuple(row["sum"]),
-                "noise": tuple(row["noise"]),
-                "noisy": tuple(row["noisy"]),
-                "epsilon": float(row["epsilon"]),
-                "contributors": int(row["contributors"]),
-            }
-            for key, row in state["released"].items()
-        },
+        "released": {key: _copy_row(row) for key, row in state["released"].items()},
     }
 
 
-def _codes(state, rec):
+def _dropped_identities(state):
+    """Folded identities on the dropout roster (case/space insensitive)."""
+    return {item.strip().lower() for item in state["dropped"]}
+
+
+def _client_rounds(state):
+    """Folded client identity -> round in which it was already counted."""
+    return {key.strip().lower(): value for key, value in state["clients"].items()}
+
+
+def _codes(state, rec, dropped=None, client_rounds=None):
     clipped = clip_contribution(rec["vector"], state["cap"])
+    if dropped is None:
+        dropped = _dropped_identities(state)
+    if client_rounds is None:
+        client_rounds = _client_rounds(state)
     codes = []
-    if state["clients"].get(rec["client"]) == rec["round"]:
+    if rec["client"] in dropped:
+        codes.append("dropped-client")
+    if client_rounds.get(rec["client"]) == rec["round"]:
         codes.append("duplicate-client")
-    if tuple(clipped) != tuple(rec["vector"]):
+    if _was_bounded(rec["vector"], clipped):
         codes.append("bounded")
     return tuple(sorted(set(codes))), clipped
 
@@ -249,7 +304,15 @@ def budget_left(state):
 
 
 def aggregate(state, raws, round_no, epsilon, seed):
-    """Screen one batch, then release a noisy sum if the gates allow it."""
+    """Screen one batch, then release a noisy sum if the gates allow it.
+
+    The result always carries a new ``state`` dict; the caller's ``state``
+    is never modified.  Gate order: parse/validate the whole batch ->
+    screen every report -> contributor threshold (no charge) -> budget
+    cap (no charge on refusal) -> noise + commit.  A round already holding
+    a release returns that release with ``already-released`` and charges
+    nothing again.
+    """
     _check_state(state)
     round_no = _fold_round(round_no)
     if round_no != state["round"]:
@@ -260,6 +323,17 @@ def aggregate(state, raws, round_no, epsilon, seed):
         raise ValueError("invalid epsilon")
     if not isinstance(raws, (list, tuple)):
         raise ValueError("invalid batch")
+
+    # One release per round: a repeat call hands back the original release.
+    if round_no in state["released"]:
+        stored = state["released"][round_no]
+        return {
+            "state": _copy(state),
+            "release": _copy_row(stored),
+            "reports": (),
+            "codes": ("already-released",),
+        }
+
     parsed = []
     for item in raws:
         if isinstance(item, str):
@@ -271,20 +345,26 @@ def aggregate(state, raws, round_no, epsilon, seed):
     for rec in parsed:
         if rec["round"] != round_no:
             raise ValueError("stale report")
-    snapshot = state
-    seen = set()
-    accepted = []
-    reports = []
     width = len(parsed[0]["vector"]) if parsed else 0
     for rec in parsed:
         if len(rec["vector"]) != width:
             raise ValueError("dimension mismatch")
+
+    # All writes go to this private copy; the caller's ledger stays untouched
+    # whether the batch is refused or committed.
+    ledger = _copy(state)
+    dropped = _dropped_identities(ledger)
+    client_rounds = _client_rounds(ledger)
+
+    seen_in_batch = set()
+    accepted = []
+    reports = []
     total = [0.0] * width
     for rec in parsed:
-        codes, clipped = _codes(snapshot, rec)
-        if rec["client"] in seen:
+        codes, clipped = _codes(ledger, rec, dropped, client_rounds)
+        if rec["client"] in seen_in_batch:
             codes = tuple(sorted(set(codes) | {"duplicate-client"}))
-        seen.add(rec["client"])
+        seen_in_batch.add(rec["client"])
         blocking = tuple(code for code in codes if code != "bounded")
         if blocking:
             reports.append(
@@ -307,39 +387,49 @@ def aggregate(state, raws, round_no, epsilon, seed):
             }
         )
     reports.sort(key=lambda row: (row["client"], row["round"]))
-    spent = float(snapshot["spent"].get(round_no, 0.0))
-    snapshot["spent"][round_no] = round(spent + float(epsilon), PLACES)
+
+    # Contributor threshold comes first: a thin batch is refused and the
+    # budget ledger is not touched.
     if len(accepted) < MIN_CONTRIBUTORS:
         return {
-            "state": snapshot,
+            "state": ledger,
             "release": None,
             "reports": tuple(reports),
             "codes": ("insufficient-contributors",),
         }
-    if spent + float(epsilon) > EPS_CAP:
+
+    # Cumulative budget with ordered accumulation; exactly filling the cap
+    # is allowed, going over is refused without charging.
+    spent = float(ledger["spent"].get(round_no, 0.0))
+    charged = round(spent + float(epsilon), PLACES)
+    if charged > EPS_CAP:
         return {
-            "state": snapshot,
+            "state": ledger,
             "release": None,
             "reports": tuple(reports),
             "codes": ("budget-exhausted",),
         }
-    scale = sensitivity(snapshot["cap"]) / float(epsilon)
+
+    scale = sensitivity(ledger["cap"]) / float(epsilon)
     noise = noise_for(scale, seed, len(total))
-    noisy = tuple(round(value, PLACES) for value in (base + step for base, step in zip(total, noise)))
     row = {
         "sum": tuple(round(value, PLACES) for value in total),
         "noise": tuple(noise),
-        "noisy": noisy,
+        "noisy": tuple(
+            round(base + step, PLACES) for base, step in zip(total, noise)
+        ),
         "epsilon": round(float(epsilon), PLACES),
         "contributors": len(accepted),
     }
-    snapshot["spent"][round_no] = round(spent + float(epsilon), PLACES)
-    snapshot["released"][round_no] = row
+
+    # Commit the whole release at once.
+    ledger["spent"][round_no] = charged
+    ledger["released"][round_no] = row
     for client in accepted:
-        snapshot["clients"][client] = round_no
+        ledger["clients"][client] = round_no
     return {
-        "state": snapshot,
-        "release": dict(row),
+        "state": ledger,
+        "release": _copy_row(row),
         "reports": tuple(reports),
         "codes": (),
     }
